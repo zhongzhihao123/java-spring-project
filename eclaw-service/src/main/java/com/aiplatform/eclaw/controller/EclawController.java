@@ -2,15 +2,19 @@ package com.aiplatform.eclaw.controller;
 
 import com.aiplatform.common.dto.ApiResponse;
 import com.aiplatform.eclaw.dto.ChatResponsePayload;
+import com.aiplatform.eclaw.dto.ChatStreamEvent;
 import com.aiplatform.eclaw.entity.*;
 import com.aiplatform.eclaw.service.ChatService;
 import com.aiplatform.eclaw.service.EclawService;
 import com.aiplatform.eclaw.service.PendingActionService;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 @RestController
 @RequestMapping("/api/eclaw")
@@ -474,6 +478,67 @@ public class EclawController {
         return ApiResponse.success(response.toMap());
     }
 
+    @PostMapping(value = "/chat/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter chatStream(@RequestBody Map<String, Object> body) {
+        Long agentId = body.containsKey("agentId") ? Long.valueOf(body.get("agentId").toString()) : null;
+        Long sessionId = body.containsKey("sessionId") ? Long.valueOf(body.get("sessionId").toString()) : null;
+        Long modelId = body.containsKey("modelId") && body.get("modelId") != null ? Long.valueOf(body.get("modelId").toString()) : null;
+        String message = body.get("message").toString();
+
+        List<Long> skillIds = null;
+        if (body.containsKey("skillIds") && body.get("skillIds") != null) {
+            skillIds = new java.util.ArrayList<>();
+            for (Object id : (List<?>) body.get("skillIds")) {
+                skillIds.add(Long.valueOf(id.toString()));
+            }
+        }
+
+        List<Long> mcpIds = null;
+        if (body.containsKey("mcpIds") && body.get("mcpIds") != null) {
+            mcpIds = new java.util.ArrayList<>();
+            for (Object id : (List<?>) body.get("mcpIds")) {
+                mcpIds.add(Long.valueOf(id.toString()));
+            }
+        }
+
+        Agent agent = agentId != null ? service.getAgent(agentId) : null;
+        if (agent == null) {
+            agent = new Agent();
+            agent.setName("助手");
+        }
+
+        Session session = sessionId != null ? service.getSession(sessionId) : null;
+        SseEmitter emitter = new SseEmitter(0L);
+        if (session == null) {
+            try {
+                emitter.send(SseEmitter.event().name("error").data(Map.of("message", "会话不存在"), MediaType.APPLICATION_JSON));
+                emitter.complete();
+            } catch (Exception e) {
+                emitter.completeWithError(e);
+            }
+            return emitter;
+        }
+
+        Agent finalAgent = agent;
+        List<Long> finalSkillIds = skillIds;
+        List<Long> finalMcpIds = mcpIds;
+        Session finalSession = session;
+
+        CompletableFuture.runAsync(() -> {
+            try {
+                chatService.streamChat(finalAgent, finalSession, modelId, message, finalSkillIds, finalMcpIds, event -> sendSseEvent(emitter, event));
+                emitter.complete();
+            } catch (Exception e) {
+                try {
+                    emitter.send(SseEmitter.event().name("error").data(Map.of("message", e.getMessage()), MediaType.APPLICATION_JSON));
+                } catch (Exception ignored) {}
+                emitter.completeWithError(e);
+            }
+        });
+
+        return emitter;
+    }
+
     @PostMapping("/sessions/{id}/pending-actions/{actionId}/confirm")
     public ApiResponse<Map<String, Object>> confirmPendingAction(@PathVariable Long id, @PathVariable String actionId) {
         return ApiResponse.success(pendingActionService.confirmAndExecute(id, actionId));
@@ -483,4 +548,76 @@ public class EclawController {
     public ApiResponse<Map<String, Object>> cancelPendingAction(@PathVariable Long id, @PathVariable String actionId) {
         return ApiResponse.success(pendingActionService.cancelAsMessage(id, actionId));
     }
+
+    private void sendSseEvent(SseEmitter emitter, ChatStreamEvent event) {
+        try {
+            emitter.send(SseEmitter.event().name(event.getEvent()).data(event.getData(), MediaType.APPLICATION_JSON));
+        } catch (Exception e) {
+            throw new RuntimeException("SSE event send failed", e);
+    }
+}
+
+    // ═══════════════════════════════════════════════════════════
+    // 提示词管理 (Prompts)
+    // ═══════════════════════════════════════════════════════════
+
+    @Autowired
+    private com.aiplatform.eclaw.repository.PromptRepository promptRepo;
+
+    @GetMapping("/prompts")
+    public ApiResponse<?> listPrompts(@RequestParam(required = false) String category) {
+        if (category != null && !category.isEmpty()) {
+            return ApiResponse.success(promptRepo.findByCategoryOrderByUsageCountDesc(category));
+        }
+        return ApiResponse.success(promptRepo.findAllByOrderByUsageCountDesc());
+    }
+
+    @GetMapping("/prompts/{id}")
+    public ApiResponse<?> getPrompt(@PathVariable Long id) {
+        return ApiResponse.success(promptRepo.findById(id).orElseThrow(
+            () -> new com.aiplatform.common.exception.BusinessException("提示词不存在")));
+    }
+
+    @PostMapping("/prompts")
+    public ApiResponse<?> createPrompt(@RequestBody java.util.Map<String, Object> body) {
+        com.aiplatform.eclaw.entity.Prompt prompt = new com.aiplatform.eclaw.entity.Prompt();
+        prompt.setName((String) body.get("name"));
+        prompt.setDescription((String) body.get("description"));
+        prompt.setContent((String) body.get("content"));
+        prompt.setCategory((String) body.getOrDefault("category", "general"));
+        prompt.setTags((String) body.get("tags"));
+        prompt.setIsSystem(false);
+        if (body.containsKey("createdBy")) {
+            prompt.setCreatedBy(Long.valueOf(body.get("createdBy").toString()));
+        }
+        return ApiResponse.success(promptRepo.save(prompt));
+    }
+
+    @PutMapping("/prompts/{id}")
+    public ApiResponse<?> updatePrompt(@PathVariable Long id, @RequestBody java.util.Map<String, Object> body) {
+        com.aiplatform.eclaw.entity.Prompt prompt = promptRepo.findById(id)
+            .orElseThrow(() -> new com.aiplatform.common.exception.BusinessException("提示词不存在"));
+        if (body.containsKey("name")) prompt.setName((String) body.get("name"));
+        if (body.containsKey("description")) prompt.setDescription((String) body.get("description"));
+        if (body.containsKey("content")) prompt.setContent((String) body.get("content"));
+        if (body.containsKey("category")) prompt.setCategory((String) body.get("category"));
+        if (body.containsKey("tags")) prompt.setTags((String) body.get("tags"));
+        return ApiResponse.success(promptRepo.save(prompt));
+    }
+
+    @DeleteMapping("/prompts/{id}")
+    public ApiResponse<?> deletePrompt(@PathVariable Long id) {
+        promptRepo.deleteById(id);
+        return ApiResponse.success("已删除");
+    }
+
+    @PostMapping("/prompts/{id}/use")
+    public ApiResponse<?> usePrompt(@PathVariable Long id) {
+        com.aiplatform.eclaw.entity.Prompt prompt = promptRepo.findById(id)
+            .orElseThrow(() -> new com.aiplatform.common.exception.BusinessException("提示词不存在"));
+        prompt.setUsageCount(prompt.getUsageCount() + 1);
+        promptRepo.save(prompt);
+        return ApiResponse.success(prompt);
+    }
+
 }

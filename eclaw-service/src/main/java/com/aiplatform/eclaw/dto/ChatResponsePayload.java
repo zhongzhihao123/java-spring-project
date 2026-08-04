@@ -11,6 +11,7 @@ public class ChatResponsePayload {
     private Long sessionId;
     private String sessionMode;
     private PendingActionPayload pendingAction;
+    private ChatTracePayload trace;
 
     public static ChatResponsePayload message(String content) {
         ChatResponsePayload payload = new ChatResponsePayload();
@@ -36,6 +37,7 @@ public class ChatResponsePayload {
         map.put("sessionId", sessionId);
         map.put("sessionMode", sessionMode);
         map.put("pendingAction", pendingAction);
+        map.put("trace", trace);
         return map;
     }
 
@@ -53,4 +55,6 @@ public class ChatResponsePayload {
     public void setSessionMode(String sessionMode) { this.sessionMode = sessionMode; }
     public PendingActionPayload getPendingAction() { return pendingAction; }
     public void setPendingAction(PendingActionPayload pendingAction) { this.pendingAction = pendingAction; }
+    public ChatTracePayload getTrace() { return trace; }
+    public void setTrace(ChatTracePayload trace) { this.trace = trace; }
 }
